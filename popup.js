@@ -3,18 +3,24 @@ const saveButton=document.querySelector('#save');
 const chooseButton=document.querySelector('#choose-folder');
 const folderLabel=document.querySelector('#folder-label');
 const restoreButton=document.querySelector('#restore');
-const fileInput=document.querySelector('#file');
+const chooseFileButton=document.querySelector('#choose-file');
+const fileLabel=document.querySelector('#file-label');
 const preview=document.querySelector('#preview');
 const status=document.querySelector('#status');
+const PICKER_ID='tabkeeper-backup';
 let parsed=null;
+let parsedHandle=null;
 let directoryHandle=null;
+// Last place a save or restore succeeded: the save folder (directory handle)
+// or the restored JSON (file handle, whose parent folder the pickers open in).
+let lastLocation=null;
 let busy=false;
 
 function report(text,error=false) { status.textContent=text;status.className=error?'error':''; }
 function setBusy(value) {
   busy=value;chooseButton.disabled=value;
   saveButton.disabled=value||!directoryHandle;
-  fileInput.disabled=value;
+  chooseFileButton.disabled=value;
   restoreButton.disabled=value||!parsed||parsed.ordered.length===0;
 }
 function refreshFolder() {
@@ -29,35 +35,55 @@ function openDb() {
     req.onerror=()=>reject(req.error);
   });
 }
-async function readFolder() {
+async function readSetting(key) {
   const db=await openDb();
   try {
     return await new Promise((resolve,reject)=>{
-      const req=db.transaction('settings','readonly').objectStore('settings').get('directory');
+      const req=db.transaction('settings','readonly').objectStore('settings').get(key);
       req.onsuccess=()=>resolve(req.result||null);
       req.onerror=()=>reject(req.error);
     });
   } finally {db.close();}
 }
-async function persistFolder(handle) {
+async function writeSetting(key,value) {
   const db=await openDb();
   try {
     await new Promise((resolve,reject)=>{
       const tx=db.transaction('settings','readwrite');
-      tx.objectStore('settings').put(handle,'directory');
+      tx.objectStore('settings').put(value,key);
       tx.oncomplete=()=>resolve();
       tx.onerror=()=>reject(tx.error);
       tx.onabort=()=>reject(tx.error);
     });
   } finally {db.close();}
 }
+async function rememberLocation(handle) {
+  lastLocation=handle;
+  // The operation itself succeeded; failing to remember the location is not fatal.
+  try {await writeSetting('lastLocation',handle);}
+  catch(error){console.error('既定のフォルダーを記憶できませんでした:',error);}
+}
+// Both pickers start where the last save or restore happened.
+function pickerStart() {
+  const start=lastLocation||directoryHandle;
+  return start?{startIn:start}:{id:PICKER_ID};
+}
+async function openPicker(open,options) {
+  try {return await open({...options,...pickerStart()});}
+  catch(error) {
+    // A remembered location that no longer exists must not block the picker.
+    if(error.name==='AbortError'||!lastLocation&&!directoryHandle) throw error;
+    return open({...options,id:PICKER_ID});
+  }
+}
 async function init() {
   try {
-    if(typeof window.showDirectoryPicker!=='function') {
-      report('このChrome環境はフォルダーへの直接保存に対応していません。',true);
-      chooseButton.disabled=true;return;
+    if(typeof window.showDirectoryPicker!=='function'||typeof window.showOpenFilePicker!=='function') {
+      report('このChrome環境はフォルダーへの直接保存・ファイル選択に対応していません。',true);
+      chooseButton.disabled=true;chooseFileButton.disabled=true;return;
     }
-    directoryHandle=await readFolder();
+    directoryHandle=await readSetting('directory');
+    lastLocation=await readSetting('lastLocation');
     refreshFolder();
     if(directoryHandle && await directoryHandle.queryPermission({mode:'readwrite'})!=='granted') {
       report('保存先は記憶されています。保存ボタンを押して書き込みを再許可してください。');
@@ -69,9 +95,10 @@ chooseButton.addEventListener('click',async()=>{
   if(busy||typeof window.showDirectoryPicker!=='function') return;
   setBusy(true);
   try {
-    const selected=await window.showDirectoryPicker({mode:'readwrite',id:'tabkeeper-backup'});
-    await persistFolder(selected);
+    const selected=await openPicker(o=>window.showDirectoryPicker(o),{mode:'readwrite'});
+    await writeSetting('directory',selected);
     directoryHandle=selected;
+    await rememberLocation(selected);
     refreshFolder();
     report('保存先フォルダーを記憶しました。');
   } catch(error) {
@@ -97,19 +124,31 @@ saveButton.addEventListener('click',async()=>{
         directoryHandle,TabKeeperSession.makeFilename(new Date()),JSON.stringify(snapshot,null,2)
       )
     );
+    await rememberLocation(directoryHandle);
     report(snapshot.tabs.length+'タブを保存しました: '+filename);
   } catch(error) {report('保存失敗: '+error.message+'\n保存先が削除・移動された場合やアクセスできない場合は、保存先フォルダーを選択・変更してください。',true);}
   finally {setBusy(false);}
 });
-fileInput.addEventListener('change',async()=>{
-  parsed=null;preview.hidden=true;restoreButton.disabled=true;
-  const file=fileInput.files?.[0];
-  if(!file) return;
-  if(file.size>2*1024*1024){report('JSONは2MB以下にしてください。',true);return;}
+chooseFileButton.addEventListener('click',async()=>{
+  if(busy||typeof window.showOpenFilePicker!=='function') return;
+  let handle;
   try {
+    [handle]=await openPicker(o=>window.showOpenFilePicker(o),{
+      multiple:false,types:[{description:'TabKeeper JSON',accept:{'application/json':['.json']}}]
+    });
+  } catch(error) {
+    if(error.name!=='AbortError') report('ファイル選択失敗: '+error.message,true);
+    return;
+  }
+  parsed=null;parsedHandle=null;preview.hidden=true;restoreButton.disabled=true;
+  fileLabel.textContent='選択中のファイル: '+handle.name;
+  try {
+    const file=await handle.getFile();
+    if(file.size>2*1024*1024){report('JSONは2MB以下にしてください。',true);return;}
     parsed=TabKeeperSession.parseSnapshot(JSON.parse(await file.text()));
+    parsedHandle=handle;
     preview.textContent='保存: '+parsed.tabs.length+'タブ\n復元可能: '+parsed.ordered.length+'タブ\nスキップ: '+parsed.skipped+'タブ';
-    preview.hidden=false;restoreButton.disabled=parsed.ordered.length===0;
+    preview.hidden=false;restoreButton.disabled=busy||parsed.ordered.length===0;
     report('内容を確認して復元してください。');
   } catch(error){report('読み込み失敗: '+error.message,true);}
 });
@@ -128,6 +167,7 @@ restoreButton.addEventListener('click',async()=>{
     }
     const active=tabs.findIndex(tab=>tab.active);
     await chrome.tabs.update(ids[active>=0?active:0],{active:true});
+    await rememberLocation(parsedHandle);
     report(tabs.length+'タブを新しいウィンドウに復元しました。');
   }catch(error){report('復元中にエラー: '+error.message+'\n一部のタブは既に復元されている可能性があります。',true);}
   finally{setBusy(false);}
